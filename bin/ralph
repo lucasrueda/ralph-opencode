@@ -212,9 +212,18 @@ main() {
         fi
         
         # Build opencode command
+        local prompt="@$PRD_FILE @progress.txt \\
+  1. Find the highest-priority task and implement it. \\
+  2. Run your tests and type checks. \\
+  3. Update the PRD with what was done. \\
+  4. Append your progress to progress.txt. \\
+  5. Commit your changes. \\
+  ONLY WORK ON A SINGLE TASK. \\
+  If the PRD is complete, output <promise>COMPLETE</promise>."
+
         local opencode_cmd="opencode run"
         [[ -n "$MODEL" ]] && opencode_cmd="$opencode_cmd -m $MODEL"
-        opencode_cmd="$opencode_cmd \"/ralph\""
+        opencode_cmd="$opencode_cmd \"$prompt\""
         
         if [[ "$DRY_RUN" == true ]]; then
             echo -e "${YELLOW}[DRY RUN]${NC} Would execute: $opencode_cmd"
