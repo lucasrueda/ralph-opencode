@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 #
-# Ralph - Autonomous AI Agent for OpenCode
-# Iteratively implements PRD stories until all are complete
+# Ralph - Autonomous AI Agent Runner
+# Iteratively works through a markdown plan until all tasks are complete
 #
 # Usage: ralph [options]
-#   -m, --model MODEL        Model to use (or 'select' to choose interactively)
 #   -n, --max-iterations N   Maximum iterations (default: 10)
-#   -p, --prd FILE           Path to prd.json (default: ./prd.json)
+#   -p, --plan FILE          Path to plan markdown (default: auto-discover RALPH_*.md)
+#   -c, --command CMD        AI command to run (default: $RALPH_COMMAND or "opencode run")
+#   -m, --model MODEL        Model ID to use (skip interactive selector)
+#   -k, --check              Validate plan file syntax and exit
 #   -d, --dry-run            Show what would be done without executing
 #   -h, --help               Show this help message
 #
@@ -18,35 +20,106 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
+CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 # Default values
 MAX_ITERATIONS=10
-PRD_FILE="./prd.json"
+PLAN_FILE=""
+AI_COMMAND="${RALPH_COMMAND:-opencode run}"
+AI_MODEL=""
+CHECK_ONLY=false
 DRY_RUN=false
-MODEL=""
+
+# ── Model catalog ──────────────────────────────────────────────────
+# Groups map to opencode model IDs (opencode run -m <model>)
+declare -A MODEL_IDS=(
+    # Anthropic
+    ["claude-opus-4-6"]="anthropic/claude-opus-4-6"
+    ["claude-opus-4-5"]="anthropic/claude-opus-4-5"
+    ["claude-opus-4-1"]="anthropic/claude-opus-4-1"
+    ["claude-sonnet-4-5"]="anthropic/claude-sonnet-4-5"
+    ["claude-sonnet-4"]="anthropic/claude-sonnet-4-0"
+    ["claude-haiku-4-5"]="anthropic/claude-haiku-4-5"
+    # OpenCode Free (Zen)
+    ["kimi-k2.5-free"]="opencode/kimi-k2.5-free"
+    ["glm-5-free"]="opencode/glm-5-free"
+    ["minimax-m2.5-free"]="opencode/minimax-m2.5-free"
+    ["trinity-large-free"]="opencode/trinity-large-preview-free"
+    ["gpt-5-nano"]="opencode/gpt-5-nano"
+    # Z.AI Coding Plan
+    ["glm-5"]="zai-coding-plan/glm-5"
+    ["glm-4.7"]="zai-coding-plan/glm-4.7"
+    ["glm-4.7-flashx"]="zai-coding-plan/glm-4.7-flashx"
+    ["glm-4.7-flash"]="zai-coding-plan/glm-4.7-flash"
+    ["glm-4.6"]="zai-coding-plan/glm-4.6"
+    ["glm-4.6v"]="zai-coding-plan/glm-4.6v"
+    ["glm-4.5"]="zai-coding-plan/glm-4.5"
+    ["glm-4.5-flash"]="zai-coding-plan/glm-4.5-flash"
+    ["glm-4.5v"]="zai-coding-plan/glm-4.5v"
+    ["glm-4.5-air"]="zai-coding-plan/glm-4.5-air"
+    # MiniMax Coding Plan
+    ["minimax-m2.5-highspeed"]="minimax-coding-plan/MiniMax-M2.5-highspeed"
+    ["minimax-m2.5"]="minimax-coding-plan/MiniMax-M2.5"
+    ["minimax-m2.1"]="minimax-coding-plan/MiniMax-M2.1"
+    ["minimax-m2"]="minimax-coding-plan/MiniMax-M2"
+    # Kimi
+    ["kimi-k2"]="openrouter/moonshotai/kimi-k2"
+    ["kimi-k2.5-tee"]="chutes/moonshotai/Kimi-K2.5-TEE"
+    # Google
+    ["gemini-3-pro"]="google/gemini-3-pro-preview"
+    ["gemini-3-flash"]="google/gemini-3-flash-preview"
+    ["gemini-2.5-pro"]="google/gemini-2.5-pro"
+    ["gemini-2.5-flash"]="google/gemini-2.5-flash"
+)
+
+# Group definitions: label → space-separated list of short names
+declare -a MODEL_GROUPS=(
+    "Anthropic"
+    "OpenCode Free (Zen)"
+    "Z.AI Coding Plan"
+    "MiniMax Coding Plan"
+    "Kimi"
+    "Google"
+)
+declare -A MODEL_GROUP_ITEMS=(
+    ["Anthropic"]="claude-opus-4-6 claude-opus-4-5 claude-opus-4-1 claude-sonnet-4-5 claude-sonnet-4 claude-haiku-4-5"
+    ["OpenCode Free (Zen)"]="kimi-k2.5-free glm-5-free minimax-m2.5-free trinity-large-free gpt-5-nano"
+    ["Z.AI Coding Plan"]="glm-5 glm-4.7 glm-4.7-flashx glm-4.7-flash glm-4.6 glm-4.6v glm-4.5 glm-4.5-flash glm-4.5v glm-4.5-air"
+    ["MiniMax Coding Plan"]="minimax-m2.5-highspeed minimax-m2.5 minimax-m2.1 minimax-m2"
+    ["Kimi"]="kimi-k2 kimi-k2.5-tee"
+    ["Google"]="gemini-3-pro gemini-3-flash gemini-2.5-pro gemini-2.5-flash"
+)
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -m|--model)
-            MODEL="$2"
-            shift 2
-            ;;
         -n|--max-iterations)
             MAX_ITERATIONS="$2"
             shift 2
             ;;
-        -p|--prd)
-            PRD_FILE="$2"
+        -p|--plan)
+            PLAN_FILE="$2"
             shift 2
+            ;;
+        -c|--command)
+            AI_COMMAND="$2"
+            shift 2
+            ;;
+        -m|--model)
+            AI_MODEL="$2"
+            shift 2
+            ;;
+        -k|--check)
+            CHECK_ONLY=true
+            shift
             ;;
         -d|--dry-run)
             DRY_RUN=true
             shift
             ;;
         -h|--help)
-            head -15 "$0" | tail -11
+            head -15 "$0" | tail -13
             exit 0
             ;;
         *)
@@ -56,64 +129,54 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Interactive model selection
+# ── Interactive model selector ─────────────────────────────────────
 select_model() {
-    echo -e "${BLUE}Fetching available models...${NC}"
-    
-    local models
-    models=$(opencode models 2>/dev/null)
-    
-    if [[ -z "$models" ]]; then
-        echo -e "${RED}Failed to fetch models. Is OpenCode configured?${NC}"
-        exit 1
-    fi
-    
-    # Convert to array
-    local model_array=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && model_array+=("$line")
-    done <<< "$models"
-    
-    local total=${#model_array[@]}
-    
+    # Build a flat numbered list across all groups
+    local -a all_names=()
+    local -a all_ids=()
+    local num=1
+
     echo ""
-    echo -e "${GREEN}Available models (${total} total):${NC}"
+    echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BLUE}║${NC}  ${GREEN}Select a model${NC}                                              ${BLUE}║${NC}"
+    echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
-    
-    # Show models with numbers
-    local i=1
-    for model in "${model_array[@]}"; do
-        printf "  %3d) %s\n" "$i" "$model"
-        ((i++))
+
+    for group in "${MODEL_GROUPS[@]}"; do
+        echo -e "  ${CYAN}${group}${NC}"
+        for short_name in ${MODEL_GROUP_ITEMS[$group]}; do
+            local model_id="${MODEL_IDS[$short_name]}"
+            printf "    ${YELLOW}%2d${NC})  %-24s  ${BLUE}%s${NC}\n" "$num" "$short_name" "$model_id"
+            all_names+=("$short_name")
+            all_ids+=("$model_id")
+            ((num++))
+        done
+        echo ""
     done
-    
+
+    local choice
+    while true; do
+        read -rp "  Enter number (1-$((num-1))): " choice
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice < num )); then
+            break
+        fi
+        echo -e "  ${RED}Invalid choice. Try again.${NC}"
+    done
+
+    local idx=$((choice - 1))
+    AI_MODEL="${all_ids[$idx]}"
     echo ""
-    read -rp "Select model number (1-${total}): " selection
-    
-    # Validate selection
-    if ! [[ "$selection" =~ ^[0-9]+$ ]] || [[ "$selection" -lt 1 ]] || [[ "$selection" -gt "$total" ]]; then
-        echo -e "${RED}Invalid selection${NC}"
-        exit 1
-    fi
-    
-    MODEL="${model_array[$((selection-1))]}"
-    echo ""
-    echo -e "${GREEN}Selected: ${YELLOW}${MODEL}${NC}"
+    echo -e "  Selected: ${GREEN}${all_names[$idx]}${NC} (${BLUE}${AI_MODEL}${NC})"
     echo ""
 }
-
-# Handle model selection if requested
-if [[ "$MODEL" == "select" ]]; then
-    select_model
-fi
 
 # Check dependencies
 check_dependencies() {
     local missing=()
-    command -v jq &> /dev/null || missing+=("jq")
-    command -v opencode &> /dev/null || missing+=("opencode")
+    local ai_bin="${AI_COMMAND%% *}"
+    command -v "$ai_bin" &> /dev/null || missing+=("$ai_bin")
     command -v git &> /dev/null || missing+=("git")
-    
+
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo -e "${RED}Missing dependencies: ${missing[*]}${NC}"
         echo "Please install them and try again."
@@ -121,35 +184,307 @@ check_dependencies() {
     fi
 }
 
-# Check if PRD file exists
-check_prd() {
-    if [[ ! -f "$PRD_FILE" ]]; then
-        echo -e "${RED}PRD file not found: $PRD_FILE${NC}"
+# ── Interactive plan selector ───────────────────────────────────────
+select_plan() {
+    local -a plans=()
+    while IFS= read -r found; do
+        plans+=("$found")
+    done < <(ls RALPH_*.md 2>/dev/null | sort)
+
+    echo ""
+    echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BLUE}║${NC}  ${GREEN}Select a plan${NC}                                               ${BLUE}║${NC}"
+    echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+
+    local num=1
+    for plan in "${plans[@]}"; do
+        printf "    ${YELLOW}%2d${NC})  %s\n" "$num" "$plan"
+        ((num++))
+    done
+
+    local choice
+    while true; do
+        read -rp "  Enter number (1-${#plans[@]}): " choice
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#plans[@]} )); then
+            break
+        fi
+        echo -e "  ${RED}Invalid choice. Try again.${NC}"
+    done
+
+    PLAN_FILE="${plans[$((choice-1))]}"
+    echo ""
+    echo -e "  Selected: ${GREEN}${PLAN_FILE}${NC}"
+    echo ""
+}
+
+# Discover plan file (auto-discover RALPH_*.md or use -p)
+discover_plan() {
+    if [[ -n "$PLAN_FILE" ]]; then
+        if [[ ! -f "$PLAN_FILE" ]]; then
+            echo -e "${RED}Plan file not found: $PLAN_FILE${NC}"
+            exit 1
+        fi
+        return
+    fi
+    # Auto-discover: find RALPH_*.md files
+    local -a plans=()
+    while IFS= read -r found; do
+        plans+=("$found")
+    done < <(ls RALPH_*.md 2>/dev/null | sort) || true
+
+    if [[ ${#plans[@]} -eq 0 ]]; then
+        echo -e "${RED}No RALPH_*.md file found in current directory.${NC}"
         echo ""
-        echo "To get started, create a prd.json file:"
-        echo "  1. Run: opencode \"/generate-prd <your project description>\""
-        echo "  2. Run: opencode \"/convert-to-json\""
-        echo "  3. Run: ralph"
+        echo "Create a plan file (e.g. RALPH_my_feature.md) with tasks formatted as:"
+        echo "  ### [ ] 1.1 Task title"
+        echo "  - Task details..."
+        echo ""
+        echo "Or specify a plan file with: ralph -p path/to/plan.md"
         exit 1
+    elif [[ ${#plans[@]} -eq 1 ]]; then
+        PLAN_FILE="${plans[0]}"
+    else
+        select_plan
     fi
 }
 
-# Get count of incomplete stories
+# ── Plan validator ──────────────────────────────────────────────────
+# All arithmetic uses `x=$((x + 1))` instead of `((x++))` to avoid
+# exit-code 1 when the expression evaluates to 0 under `set -e`.
+validate_plan() {
+    local errors=0
+    local warnings=0
+    local file="$PLAN_FILE"
+
+    echo ""
+    echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
+    echo -e "${BLUE}║${NC}  ${GREEN}Plan Validator${NC}                                              ${BLUE}║${NC}"
+    echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
+    echo ""
+    echo -e "  File: ${YELLOW}${file}${NC}"
+    echo ""
+
+    # ── E1: File must exist and be non-empty ──
+    if [[ ! -s "$file" ]]; then
+        echo -e "  ${RED}E1${NC}  File is empty or does not exist"
+        errors=$((errors + 1))
+        echo ""
+        echo -e "  Errors: ${RED}${errors}${NC} | Warnings: ${YELLOW}${warnings}${NC}"
+        echo -e "  Result: ${RED}INVALID${NC}"
+        return 1
+    fi
+
+    # ── E2: Must have at least one task ──
+    local task_count
+    task_count=$(grep -c '^### \[' "$file" 2>/dev/null) || true
+    if [[ "${task_count:-0}" -eq 0 ]]; then
+        echo -e "  ${RED}E2${NC}  No tasks found (expected lines matching: ### [ ] or ### [x])"
+        errors=$((errors + 1))
+    fi
+
+    # ── E3: Every task line must have an ID after the checkbox ──
+    while IFS=: read -r lnum content; do
+        local after_checkbox
+        after_checkbox=$(echo "$content" | sed -E 's/^### \[[xX ]\] ?//')
+        if [[ -z "${after_checkbox// /}" ]]; then
+            echo -e "  ${RED}E3${NC}  Line ${lnum}: Task has no ID or title after checkbox"
+            echo -e "       ${CYAN}${content}${NC}"
+            errors=$((errors + 1))
+        fi
+    done < <(grep -n '^### \[' "$file" 2>/dev/null || true)
+
+    # ── E4: Task IDs must be unique ──
+    local -A seen_ids=()
+    while IFS=: read -r lnum content; do
+        local task_id
+        task_id=$(echo "$content" | sed -E 's/^### \[[xX ]\] //' | awk '{print $1}')
+        if [[ -n "$task_id" ]]; then
+            if [[ -n "${seen_ids[$task_id]:-}" ]]; then
+                echo -e "  ${RED}E4${NC}  Duplicate task ID \"${task_id}\" on lines ${seen_ids[$task_id]} and ${lnum}"
+                errors=$((errors + 1))
+            else
+                seen_ids[$task_id]="$lnum"
+            fi
+        fi
+    done < <(grep -n '^### \[' "$file" 2>/dev/null || true)
+
+    # ── E5: No malformed checkboxes ──
+    while IFS=: read -r lnum content; do
+        # Valid patterns: "### [ ] ..." or "### [x] ..." or "### [X] ..."
+        if [[ "$content" =~ ^###\ \[\ \]\  ]] || \
+           [[ "$content" =~ ^###\ \[x\]\  ]] || \
+           [[ "$content" =~ ^###\ \[X\]\  ]]; then
+            : # valid
+        else
+            echo -e "  ${RED}E5${NC}  Line ${lnum}: Malformed checkbox syntax"
+            echo -e "       ${CYAN}${content}${NC}"
+            echo -e "       Expected: ${GREEN}### [ ] ID Title${NC} or ${GREEN}### [x] ID Title${NC}"
+            errors=$((errors + 1))
+        fi
+    done < <(grep -n '^### \[' "$file" 2>/dev/null || true)
+
+    # ── W1: Should have an H1 heading ──
+    if ! grep -q '^# ' "$file" 2>/dev/null; then
+        echo -e "  ${YELLOW}W1${NC}  No # H1 heading found (used for project name)"
+        warnings=$((warnings + 1))
+    fi
+
+    # ── W2: Tasks with no content body ──
+    local prev_task_line=0
+    local prev_task_id=""
+    local cl=0
+    while IFS=: read -r lnum content; do
+        if [[ $prev_task_line -gt 0 ]]; then
+            cl=$(sed -n "$((prev_task_line+1)),$((lnum-1))p" "$file" | grep -cv '^[[:space:]]*$' 2>/dev/null) || true
+            if [[ "${cl:-0}" -eq 0 ]]; then
+                echo -e "  ${YELLOW}W2${NC}  Task \"${prev_task_id}\" (line ${prev_task_line}) has no content body"
+                warnings=$((warnings + 1))
+            fi
+        fi
+        prev_task_line=$lnum
+        prev_task_id=$(echo "$content" | sed -E 's/^### \[[xX ]\] //' | awk '{print $1}')
+    done < <(grep -n '^### \[' "$file" 2>/dev/null || true)
+    # Check the last task too
+    if [[ $prev_task_line -gt 0 ]]; then
+        local total_lines
+        total_lines=$(wc -l < "$file" | tr -d ' ')
+        if [[ $prev_task_line -lt $total_lines ]]; then
+            cl=$(sed -n "$((prev_task_line+1)),${total_lines}p" "$file" | grep -cv '^[[:space:]]*$' 2>/dev/null) || true
+            if [[ "${cl:-0}" -eq 0 ]]; then
+                echo -e "  ${YELLOW}W2${NC}  Task \"${prev_task_id}\" (line ${prev_task_line}) has no content body"
+                warnings=$((warnings + 1))
+            fi
+        fi
+    fi
+
+    # ── W3: Tasks without a Verification section ──
+    local w3_id="" w3_line=0 w3_verif=false
+    local w3_n=0
+    while IFS= read -r line; do
+        w3_n=$((w3_n + 1))
+        if [[ "$line" =~ ^###\ \[ ]]; then
+            if [[ -n "$w3_id" ]] && [[ "$w3_verif" == false ]]; then
+                echo -e "  ${YELLOW}W3${NC}  Task \"${w3_id}\" (line ${w3_line}) has no Verification section"
+                warnings=$((warnings + 1))
+            fi
+            w3_id=$(echo "$line" | sed -E 's/^### \[[xX ]\] //' | awk '{print $1}')
+            w3_line=$w3_n
+            w3_verif=false
+        elif [[ -n "$w3_id" ]] && [[ "$line" =~ [Vv]erif ]]; then
+            w3_verif=true
+        fi
+    done < "$file"
+    if [[ -n "$w3_id" ]] && [[ "$w3_verif" == false ]]; then
+        echo -e "  ${YELLOW}W3${NC}  Task \"${w3_id}\" (line ${w3_line}) has no Verification section"
+        warnings=$((warnings + 1))
+    fi
+
+    # ── W5: Uppercase [X] should be lowercase [x] ──
+    while IFS=: read -r lnum content; do
+        echo -e "  ${YELLOW}W5${NC}  Line ${lnum}: Uses [X] instead of [x] (inconsistent)"
+        echo -e "       ${CYAN}${content}${NC}"
+        warnings=$((warnings + 1))
+    done < <(grep -n '^### \[X\]' "$file" 2>/dev/null || true)
+
+    # ── W6: Phase sections with no tasks ──
+    local in_phase="" phase_has_tasks=false
+    local w6_n=0
+    while IFS= read -r line; do
+        w6_n=$((w6_n + 1))
+        if [[ "$line" =~ ^##\  ]] && ! [[ "$line" =~ ^###\  ]]; then
+            if [[ -n "$in_phase" ]] && [[ "$phase_has_tasks" == false ]]; then
+                echo -e "  ${YELLOW}W6${NC}  Phase \"${in_phase}\" has no tasks"
+                warnings=$((warnings + 1))
+            fi
+            in_phase=$(echo "$line" | sed 's/^## //')
+            phase_has_tasks=false
+        elif [[ "$line" =~ ^###\ \[ ]]; then
+            phase_has_tasks=true
+        fi
+    done < "$file"
+    if [[ -n "$in_phase" ]] && [[ "$phase_has_tasks" == false ]]; then
+        echo -e "  ${YELLOW}W6${NC}  Phase \"${in_phase}\" has no tasks"
+        warnings=$((warnings + 1))
+    fi
+
+    # ── Summary ──
+    local incomplete complete total
+    incomplete=$(grep -c '^### \[ \]' "$file" 2>/dev/null) || true
+    complete=$(grep -ci '^### \[x\]' "$file" 2>/dev/null) || true
+    total=$(grep -c '^### \[' "$file" 2>/dev/null) || true
+
+    echo ""
+    echo -e "  Tasks: ${GREEN}${total:-0}${NC} total (${complete:-0} complete, ${incomplete:-0} pending)"
+    echo -e "  Errors: ${RED}${errors}${NC} | Warnings: ${YELLOW}${warnings}${NC}"
+
+    if [[ $errors -gt 0 ]]; then
+        echo -e "  Result: ${RED}INVALID${NC} -- fix errors before running ralph"
+        echo ""
+        return 1
+    elif [[ $warnings -gt 0 ]]; then
+        echo -e "  Result: ${GREEN}VALID${NC} (with warnings)"
+        echo ""
+        return 0
+    else
+        echo -e "  Result: ${GREEN}VALID${NC}"
+        echo ""
+        return 0
+    fi
+}
+
+# Get count of incomplete tasks
 get_incomplete_count() {
-    jq '[.userStories[] | select(.passes == false)] | length' "$PRD_FILE"
+    local count
+    count=$(grep -c '^### \[ \]' "$PLAN_FILE" 2>/dev/null) || true
+    echo "${count:-0}"
 }
 
-# Get total story count
+# Get count of complete tasks
+get_complete_count() {
+    local count
+    count=$(grep -ci '^### \[x\]' "$PLAN_FILE" 2>/dev/null) || true
+    echo "${count:-0}"
+}
+
+# Get total task count
 get_total_count() {
-    jq '.userStories | length' "$PRD_FILE"
+    local count
+    count=$(grep -c '^### \[' "$PLAN_FILE" 2>/dev/null) || true
+    echo "${count:-0}"
 }
 
-# Get project name
+# Get project name from first H1 heading or filename
 get_project_name() {
-    jq -r '.project // "Unknown Project"' "$PRD_FILE"
+    local name
+    name=$(grep -m1 '^# ' "$PLAN_FILE" | sed 's/^# //') || true
+    if [[ -n "$name" ]]; then
+        echo "$name"
+    else
+        basename "$PLAN_FILE" .md
+    fi
 }
 
-# Check if all stories are complete
+# Extract the first incomplete task's ID (e.g. "0.1")
+get_next_task_id() {
+    grep -m1 '^### \[ \]' "$PLAN_FILE" | sed 's/^### \[ \] //' | awk '{print $1}' || true
+}
+
+# Extract the first incomplete task's full title line
+get_next_task_title() {
+    grep -m1 '^### \[ \]' "$PLAN_FILE" | sed 's/^### \[ \] //' || true
+}
+
+# Extract the first incomplete task block (title + content until next task/section)
+get_next_task_block() {
+    awk '
+        /^### \[ \]/ && !found { found=1; print; next }
+        found && /^#{1,3} / { exit }
+        found { print }
+    ' "$PLAN_FILE"
+}
+
+# Check if all tasks are complete
 all_complete() {
     local incomplete
     incomplete=$(get_incomplete_count)
@@ -159,98 +494,168 @@ all_complete() {
 # Print status banner
 print_banner() {
     local iteration=$1
-    local incomplete=$2
+    local complete=$2
     local total=$3
     local project=$4
-    
+    local task_title=$5
+
+    # Truncate task title for display
+    local display_title="$task_title"
+    if [[ ${#display_title} -gt 50 ]]; then
+        display_title="${display_title:0:47}..."
+    fi
+
     echo ""
     echo -e "${BLUE}╔══════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${BLUE}║${NC}  ${GREEN}RALPH${NC} - Autonomous AI Agent                                ${BLUE}║${NC}"
     echo -e "${BLUE}╠══════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "${BLUE}║${NC}  Project:    ${YELLOW}$project${NC}"
-    echo -e "${BLUE}║${NC}  Iteration:  ${YELLOW}$iteration / $MAX_ITERATIONS${NC}"
-    echo -e "${BLUE}║${NC}  Progress:   ${YELLOW}$((total - incomplete)) / $total${NC} stories complete"
+    # Truncate model for display
+    local display_model="${AI_MODEL}"
+    if [[ ${#display_model} -gt 42 ]]; then
+        display_model="${display_model:0:39}..."
+    fi
+
+    printf "${BLUE}║${NC}  %-60s${BLUE}║${NC}\n" "Project:    ${project:0:48}"
+    printf "${BLUE}║${NC}  %-60s${BLUE}║${NC}\n" "Model:      $display_model"
+    printf "${BLUE}║${NC}  %-60s${BLUE}║${NC}\n" "Iteration:  $iteration / $MAX_ITERATIONS"
+    printf "${BLUE}║${NC}  %-60s${BLUE}║${NC}\n" "Progress:   $complete / $total tasks complete"
+    printf "${BLUE}║${NC}  %-60s${BLUE}║${NC}\n" "Next task:  $display_title"
     echo -e "${BLUE}╚══════════════════════════════════════════════════════════════╝${NC}"
     echo ""
 }
 
+# Build the prompt for the AI agent
+build_prompt() {
+    local task_id=$1
+    local task_title=$2
+    local task_block=$3
+
+    cat <<PROMPT
+@${PLAN_FILE} @progress.txt
+
+TASK: ${task_title}
+
+${task_block}
+
+Instructions:
+1. Implement this specific task following the plan details above.
+2. Run tests and type checks as specified in the verification section.
+3. Mark this task as complete in ${PLAN_FILE}: change "### [ ] ${task_id}" to "### [x] ${task_id}".
+4. Append your progress to progress.txt with a timestamp.
+5. Commit your changes with a descriptive message.
+
+ONLY WORK ON THIS SINGLE TASK.
+If the task is complete, output COMPLETE.
+PROMPT
+}
+
 # Main loop
 main() {
+    discover_plan
+
+    # --check mode: validate and exit
+    if [[ "$CHECK_ONLY" == true ]]; then
+        validate_plan
+        exit $?
+    fi
+
+    # Pre-flight validation (errors stop ralph, warnings are shown)
+    if ! validate_plan; then
+        echo -e "${RED}Plan validation failed. Fix the errors above before running ralph.${NC}"
+        echo -e "Run ${YELLOW}ralph --check${NC} for details."
+        exit 1
+    fi
+
     check_dependencies
-    check_prd
-    
+
+    # Model selection: interactive if not passed via -m
+    if [[ -z "$AI_MODEL" ]]; then
+        select_model
+    fi
+
     local project
     project=$(get_project_name)
-    
+
     echo -e "${GREEN}Starting Ralph...${NC}"
-    echo -e "PRD: ${YELLOW}$PRD_FILE${NC}"
+    echo -e "Plan:       ${YELLOW}$PLAN_FILE${NC}"
+    echo -e "AI command: ${YELLOW}$AI_COMMAND${NC}"
+    echo -e "Model:      ${YELLOW}$AI_MODEL${NC}"
     echo -e "Max iterations: ${YELLOW}$MAX_ITERATIONS${NC}"
-    [[ -n "$MODEL" ]] && echo -e "Model: ${YELLOW}$MODEL${NC}"
-    
+
     # Initialize progress.txt if it doesn't exist
     if [[ ! -f "progress.txt" ]]; then
         echo "# Ralph Progress Log" > progress.txt
         echo "# Auto-generated by Ralph" >> progress.txt
+        echo "# Plan: $PLAN_FILE" >> progress.txt
         echo "" >> progress.txt
     fi
-    
+
     local iteration=1
-    
+
     while [[ $iteration -le $MAX_ITERATIONS ]]; do
-        local incomplete total
-        incomplete=$(get_incomplete_count)
+        local complete total task_id task_title task_block
+        complete=$(get_complete_count)
         total=$(get_total_count)
-        
-        print_banner "$iteration" "$incomplete" "$total" "$project"
-        
-        # Check if all stories are complete
+
+        # Check if all tasks are complete
         if all_complete; then
-            echo -e "${GREEN}All stories complete! Ralph is done.${NC}"
             echo ""
+            echo -e "${GREEN}All tasks complete! Ralph is done.${NC}"
             echo -e "Progress log: ${YELLOW}progress.txt${NC}"
             exit 0
         fi
-        
-        # Build opencode command
-        local prompt="@$PRD_FILE @progress.txt \\
-  1. Find the highest-priority task and implement it. \\
-  2. Run your tests and type checks. \\
-  3. Update the PRD with what was done. \\
-  4. Append your progress to progress.txt. \\
-  5. Commit your changes. \\
-  ONLY WORK ON A SINGLE TASK. \\
-  If the PRD is complete, output <promise>COMPLETE</promise>."
 
-        local opencode_cmd="opencode run"
-        [[ -n "$MODEL" ]] && opencode_cmd="$opencode_cmd -m $MODEL"
-        opencode_cmd="$opencode_cmd \"$prompt\""
-        
+        task_id=$(get_next_task_id)
+        task_title=$(get_next_task_title)
+        task_block=$(get_next_task_block)
+
+        print_banner "$iteration" "$complete" "$total" "$project" "$task_title"
+
         if [[ "$DRY_RUN" == true ]]; then
-            echo -e "${YELLOW}[DRY RUN]${NC} Would execute: $opencode_cmd"
+            echo -e "${YELLOW}[DRY RUN]${NC} Would execute: $AI_COMMAND -m $AI_MODEL \"<prompt>\""
             echo ""
+            echo -e "${CYAN}Task block that would be sent:${NC}"
+            echo "---"
+            echo "$task_block"
+            echo "---"
             exit 0
         fi
-        
-        # Run OpenCode with Ralph skill
-        echo -e "${BLUE}Running OpenCode...${NC}"
+
+        # Build prompt and run AI command
+        local prompt
+        prompt=$(build_prompt "$task_id" "$task_title" "$task_block")
+
+        echo -e "${BLUE}Running: ${NC}${AI_COMMAND} -m ${AI_MODEL} (task ${task_id})"
         echo ""
-        
-        if ! eval "$opencode_cmd"; then
-            echo -e "${RED}OpenCode exited with error. Stopping Ralph.${NC}"
+
+        if ! $AI_COMMAND -m "$AI_MODEL" "$prompt"; then
+            echo -e "${RED}AI command exited with error. Stopping Ralph.${NC}"
             exit 1
         fi
-        
+
+        # Post-iteration: check if the task was marked complete
+        if grep -qi "^### \[x\] ${task_id}" "$PLAN_FILE"; then
+            echo ""
+            echo -e "${GREEN}Task ${task_id} completed!${NC}"
+        else
+            echo ""
+            echo -e "${YELLOW}Warning: Task ${task_id} may not have been marked complete in the plan.${NC}"
+            echo -e "${YELLOW}Continuing to next iteration...${NC}"
+        fi
+
         ((iteration++))
-        
+
         # Small delay between iterations
         sleep 2
     done
-    
+
+    echo ""
     echo -e "${YELLOW}Max iterations ($MAX_ITERATIONS) reached.${NC}"
-    echo -e "Incomplete stories: ${RED}$(get_incomplete_count)${NC}"
+    echo -e "Incomplete tasks: ${RED}$(get_incomplete_count)${NC} remaining"
     echo ""
     echo "Run 'ralph' again to continue, or increase max iterations with -n flag."
     exit 1
 }
 
 main "$@"
+
